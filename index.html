@@ -1182,7 +1182,1690 @@
     $('q-fill').style.display = 'none';
     $('q-tf').style.display = 'none';
     $('q-reveal').style.display = 'none';
+    $('q-feedback"></div>
+
+          <div class="q-nav">
+            <button class="btn btn-sm" onclick="endQuiz()">🏁 结束练习</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Quiz results -->
+      <div id="quiz-results" style="display:none;">
+        <div class="card" style="text-align:center;">
+          <div style="font-size:2.5rem;font-weight:700;color:var(--primary);" id="result-score">--</div>
+          <div style="margin:8px 0;font-size:0.9rem;color:var(--secondary);" id="result-detail"></div>
+          <div class="toolbar" style="justify-content:center;margin-top:12px;">
+            <button class="btn btn-primary" onclick="backToQuizSettings()">返回设置</button>
+            <button class="btn" onclick="restartSameQuiz()">🔄 再来一次</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== TAB 3: History ===== -->
+    <div class="panel" id="tab-history">
+      <div class="card">
+        <div class="flex-between">
+          <div class="card-title" style="margin-bottom:0;">📊 练习记录</div>
+          <button class="btn btn-sm btn-danger" onclick="clearHistory()">🗑 清空</button>
+        </div>
+      </div>
+      <div id="history-list"></div>
+    </div>
+  </div>
+
+  <!-- ===== Modal: Edit Question ===== -->
+  <div id="edit-modal" class="modal-overlay" style="display:none;">
+    <div class="modal">
+      <h3>✏️ 编辑题目</h3>
+      <div class="field">
+        <label>题型</label>
+        <select id="edit-type" style="width:100%;padding:8px;border-radius:8px;border:1.5px solid var(--border);font-size:0.9rem;"></select>
+      </div>
+      <div class="field">
+        <label>题干</label>
+        <textarea id="edit-stem" rows="3" style="font-size:0.86rem;"></textarea>
+      </div>
+      <div id="edit-options-field" class="field" style="display:none;">
+        <label>选项（每行一个）</label>
+        <textarea id="edit-options" rows="4" style="font-size:0.86rem;"></textarea>
+      </div>
+      <div class="field">
+        <label>答案</label>
+        <input type="text" id="edit-answer">
+      </div>
+      <div class="field">
+        <label>解析</label>
+        <textarea id="edit-explanation" rows="2" style="font-size:0.86rem;"></textarea>
+      </div>
+      <div class="toolbar" style="justify-content:flex-end;">
+        <button class="btn btn-sm" onclick="closeEditModal()">取消</button>
+        <button class="btn btn-primary btn-sm" onclick="saveEdit()">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== Modal: Confirm ===== -->
+  <div id="confirm-modal" class="modal-overlay" style="display:none;">
+    <div class="modal" style="text-align:center;">
+      <div id="confirm-message" style="margin-bottom:14px;font-size:0.92rem;"></div>
+      <div class="toolbar" style="justify-content:center;">
+        <button class="btn btn-sm" onclick="closeConfirm()">取消</button>
+        <button class="btn btn-sm btn-danger" id="confirm-btn" onclick="">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast"></div>
+
+  <script>
+  // ========================================================================
+  //  DATA
+  // ========================================================================
+  const STORE_KEY = 'bio_quiz_v3';
+  let appData = { banks: [], categories: [], history: [] };
+  let quizState = null; // current quiz session state
+  let pendingParse = null; // parsed questions awaiting save
+  let editingQuestion = null; // { bankIdx, qIdx }
+  const MISTAKE_BANK_NAME = '⭐ 易错题';
+
+  // ========================================================================
+  //  UTILITY
+  // ========================================================================
+  function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+  function $(id) { return document.getElementById(id); }
+
+  function toast(msg) {
+    const t = $('toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(t._tid); t._tid = setTimeout(() => t.classList.remove('show'), 2000);
+  }
+
+  function escapeHTML(s) {
+    const d = document.createElement('div'); d.textContent = s; return d.innerHTML;
+  }
+
+  function shuffleArray(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  function showConfirm(msg, onConfirm) {
+    $('confirm-message').textContent = msg;
+    const btn = $('confirm-btn');
+    btn._onConfirm = onConfirm;
+    btn.onclick = () => { btn._onConfirm(); closeConfirm(); };
+    $('confirm-modal').style.display = 'flex';
+  }
+  function closeConfirm() { $('confirm-modal').style.display = 'none'; }
+
+  function genQuestionId() { return uid(); }
+
+  // ========================================================================
+  //  PARSER
+  // ========================================================================
+  function parseText(rawText) {
+    const typeNames = ['选择题', '填空题', '简答题', '判断题', '名词解释'];
+    const typeMap = {
+      '选择题': 'choice', '填空题': 'fill-blank', '判断题': 'true-false',
+      '简答题': 'short-answer', '名词解释': 'glossary'
+    };
+    const questions = [];
+
+    // Normalize: ensure newlines before type headers
+    let text = rawText.replace(/\r\n/g, '\n');
+    typeNames.forEach(h => {
+      text = text.replace(new RegExp('([^\\n])(' + h + ')', 'g'), '$1\n$2');
+    });
+
+    // Split by type headers
+    const headerRe = new RegExp('(?:^|\\n)\\s*(' + typeNames.join('|') + ')\\s*(?:\\n|$)', 'g');
+    const parts = text.split(headerRe);
+    // parts: [before, "选择题", content, "填空题", content, ...]
+
+    for (let i = 1; i < parts.length; i += 2) {
+      const cnType = parts[i].trim();
+      const content = (parts[i + 1] || '').trim();
+      if (!content) continue;
+      const qs = parseQuestionsOfType(content, typeMap[cnType] || 'choice');
+      questions.push(...qs);
+    }
+
+    return questions;
+  }
+
+  function parseQuestionsOfType(content, type) {
+    const questions = [];
+    // Also split on full-width period
+    const numRe = /(?:^|\n)(\d+)[\.\．]\s*/g;
+    const blocks = [];
+    let lastIdx = 0, lastNum = '';
+    let m;
+    while ((m = numRe.exec(content)) !== null) {
+      if (lastNum) {
+        blocks.push({ num: parseInt(lastNum), text: content.substring(lastIdx, m.index).trim() });
+      }
+      lastNum = m[1];
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastNum) {
+      blocks.push({ num: parseInt(lastNum), text: content.substring(lastIdx).trim() });
+    }
+
+    for (const block of blocks) {
+      const q = parseSingleQuestion(type, block.text, block.num);
+      if (q) questions.push(q);
+    }
+    return questions;
+  }
+
+  function parseSingleQuestion(type, text, num) {
+    const q = {
+      id: genQuestionId(),
+      type: type,
+      number: num,
+      stem: text,
+      answer: '',
+      explanation: '',
+      options: [],
+      raw: text
+    };
+
+    if (type === 'glossary') {
+      // 名词解释: split on first full-width colon
+      const ci = text.indexOf('：');
+      if (ci > 0) {
+        q.stem = text.substring(0, ci).trim();
+        q.answer = text.substring(ci + 1).trim();
+      }
+      return q;
+    }
+
+    // Extract 答案 and 解析 before truncating remaining
+    let remaining = text;
+    // First, find 答案 in the full text
+    const ansMatch = remaining.match(/答案[：:]\s*([^\n]+)/);
+    if (ansMatch) {
+      q.answer = ansMatch[1].trim();
+    }
+    // Then find 解析 (may come after 答案, on same or next line)
+    const expMatch = remaining.match(/解析[：:]\s*([^\n]+(?:\n[^\n]+)*?)\s*$/);
+    if (expMatch) {
+      q.explanation = expMatch[1].trim();
+    }
+    // Now truncate remaining to before the first answer marker
+    const ansPos = remaining.search(/答案[：:]/);
+    if (ansPos >= 0) {
+      remaining = remaining.substring(0, ansPos).trim();
+    }
+    // Also truncate any trailing 解析 text (if no 答案 marker)
+    const expPos = remaining.search(/解析[：:]/);
+    if (expPos >= 0) {
+      remaining = remaining.substring(0, expPos).trim();
+    }
+
+    if (type === 'choice') {
+      // Extract options: A-F letters followed by content
+      const optLetters = ['A','B','C','D','E','F'];
+      const optPositions = [];
+      // Find positions where a standalone option letter appears
+      for (let i = 0; i < remaining.length; i++) {
+        const ch = remaining[i];
+        if (optLetters.includes(ch)) {
+          // Check it's an option marker (preceded by space or start of string, or Chinese char)
+          const prev = i > 0 ? remaining[i-1] : ' ';
+          if (prev === ' ' || /[一-鿿]/.test(prev) || /[\n\r]/.test(prev)) {
+            // Check it's followed by content (not just end of string)
+            if (i + 1 < remaining.length && remaining[i+1] !== '') {
+              optPositions.push(i);
+            }
+          }
+        }
+      }
+
+      if (optPositions.length >= 2) {
+        q.stem = remaining.substring(0, optPositions[0]).trim();
+        for (let j = 0; j < optPositions.length; j++) {
+          const start = optPositions[j];
+          const end = j < optPositions.length - 1 ? optPositions[j+1] : remaining.length;
+          let opt = remaining.substring(start, end).trim();
+          if (opt) q.options.push(opt);
+        }
+      } else {
+        q.stem = remaining;
+      }
+    } else if (type === 'true-false') {
+      q.stem = remaining.replace(/\([\s\S]*?\)$/, '').trim();
+    } else if (type === 'short-answer') {
+      // No 答案: marker — try to separate stem from answer
+      q.stem = '';
+      q.answer = remaining;
+      const lines = remaining.split('\n').filter(s => s.trim());
+      if (lines.length >= 2) {
+        q.stem = lines[0].trim();
+        q.answer = lines.slice(1).join('\n').trim();
+      } else {
+        const numMatch = remaining.match(/[（(]\d+[）)]/);
+        if (numMatch && numMatch.index > 4) {
+          q.stem = remaining.substring(0, numMatch.index).trim();
+          q.answer = remaining.substring(numMatch.index).trim();
+        } else {
+          q.stem = '题目：';
+        }
+      }
+    } else if (type === 'fill-blank') {
+      q.stem = remaining;
+    }
+
+    return q;
+  }
+
+  // ========================================================================
+  //  STORAGE
+  // ========================================================================
+  function loadData() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (raw) {
+        appData = JSON.parse(raw);
+        if (!appData.banks) appData.banks = [];
+        if (!appData.history) appData.history = [];
+        if (!appData.categories) appData.categories = [];
+        // Ensure old banks have categoryId
+        appData.banks.forEach(b => { if (!b.categoryId) b.categoryId = null; });
+      }
+    } catch(e) { console.warn('Load error', e); }
+    // Migrate old data from v2
+    if (!appData.banks.length && !appData.categories.length) {
+      try {
+        const old = localStorage.getItem('bio_quiz_v2');
+        if (old) { const d = JSON.parse(old); if (d.banks) appData.banks = d.banks.map(b => ({...b, categoryId: null})); if (d.history) appData.history = d.history; saveData(); localStorage.removeItem('bio_quiz_v2'); }
+      } catch(e) {}
+    }
+  }
+  function saveData() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(appData)); } catch(e) {}
+  }
+
+  // ========================================================================
+  //  UI HELPERS
+  // ========================================================================
+  function switchPanel(id) {
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    document.getElementById(id).classList.add('active');
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelector(`.tab[data-panel="${id}"]`).classList.add('active');
+    if (id === 'tab-banks') renderBankList();
+    if (id === 'tab-history') renderHistory();
+    if (id === 'tab-quiz') renderQuizSettings();
+  }
+
+  // ========================================================================
+  //  BANK MANAGEMENT
+  // ========================================================================
+  const TYPE_LABELS = {
+    'choice': '选择题', 'fill-blank': '填空题', 'true-false': '判断题',
+    'short-answer': '简答题', 'glossary': '名词解释'
+  };
+
+  function parseImport() {
+    const text = $('input-text').value.trim();
+    if (!text) return toast('请先粘贴题目内容');
+    const name = $('bank-name').value.trim() || '未命名题库';
+    const questions = parseText(text);
+    if (questions.length === 0) return toast('未能解析出题目，请检查格式');
+
+    // Show preview
+    const byType = {};
+    questions.forEach(q => { byType[q.type] = (byType[q.type] || 0) + 1; });
+    const summary = Object.entries(byType).map(([t, c]) => `${TYPE_LABELS[t]||t}: ${c}题`).join(' | ');
+    $('parse-preview').innerHTML = `✅ 解析出 <strong>${questions.length}</strong> 题：${summary}`;
+    pendingParse = { name, questions };
+    $('btn-save').disabled = false;
+    toast(`解析完成，共 ${questions.length} 题`);
+  }
+
+  function saveBankFromParse() {
+    if (!pendingParse) return toast('请先解析文本');
+    const catId = $('bank-category').value || null;
+    const catName = catId ? (appData.categories.find(c => c.id === catId)||{}).name : null;
+    const bank = {
+      id: uid(),
+      name: pendingParse.name,
+      createdAt: new Date().toISOString(),
+      questions: pendingParse.questions,
+      questionCount: pendingParse.questions.length,
+      byType: {},
+      categoryId: catId,
+      isMistakeCollection: false
+    };
+    pendingParse.questions.forEach(q => {
+      bank.byType[q.type] = (bank.byType[q.type] || 0) + 1;
+    });
+    appData.banks.push(bank);
+    saveData();
+    $('input-text').value = '';
+    $('bank-name').value = '';
+    $('parse-preview').innerHTML = '';
+    $('btn-save').disabled = true;
+    pendingParse = null;
+    toast(`✅ 题库「${bank.name}」已保存`);
+    renderBankList();
+  }
+
+  function renderBankList() {
+    const container = $('bank-list');
+    // Also update category dropdown in import section
+    renderCategoryDropdown();
+
+    if (!appData.banks.length && !appData.categories.length) {
+      container.innerHTML = '<div class="empty-state">📭 暂无题库，请在上方导入</div>';
+      return;
+    }
+
+    let html = '<div class="card-title mb-8">📖 我的题库</div>';
+
+    // Category management section
+    html += '<div style="margin-bottom:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">';
+    html += '<input type="text" id="new-cat-input" placeholder="新建分类名称" style="flex:1;min-width:120px;font-size:0.84rem;padding:6px 10px;">';
+    html += '<button class="btn btn-sm btn-primary" onclick="addCategory()">+ 新建分类</button>';
+    html += '</div>';
+
+    // Show categories as folder groups
+    const uncategorizedBanks = appData.banks.filter(b => !b.categoryId && !b.isMistakeCollection);
+    const mistakeBanks = appData.banks.filter(b => b.isMistakeCollection);
+
+    // Render each category
+    appData.categories.forEach(cat => {
+      const catBanks = appData.banks.filter(b => b.categoryId === cat.id);
+      html += '<div style="border:1.5px solid var(--border);border-radius:10px;margin-bottom:8px;overflow:hidden;">';
+      html += `<div style="background:#f0ede8;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;cursor:pointer;" onclick="toggleCategory('${cat.id}')">`;
+      html += `<span>📁 <strong>${escapeHTML(cat.name)}</strong> <span class="text-sm text-secondary">(${catBanks.length}个题库 | ${catBanks.reduce((s,b)=>s+b.questions.length,0)}题)</span></span>`;
+      html += `<span style="display:flex;gap:4px;">`;
+      html += `<button class="btn btn-sm" onclick="event.stopPropagation();renameCategory('${cat.id}')">✏️</button>`;
+      html += `<button class="btn btn-sm btn-danger" onclick="event.stopPropagation();deleteCategory('${cat.id}')">🗑</button>`;
+      html += `<span id="cat-arrow-${cat.id}" style="transition:0.2s;">▼</span></span></div>`;
+      html += `<div id="cat-body-${cat.id}" style="display:block;">`;
+      catBanks.forEach(b => {
+        const idx = appData.banks.indexOf(b);
+        html += renderBankRow(idx, b);
+      });
+      if (!catBanks.length) html += '<div class="text-sm text-secondary" style="padding:10px 14px;">此分类下暂无题库</div>';
+      html += '</div></div>';
+    });
+
+    // Uncategorized banks
+    if (uncategorizedBanks.length) {
+      html += '<div class="text-sm text-secondary mb-8 mt-8">📂 未分类</div>';
+      uncategorizedBanks.forEach(b => {
+        html += renderBankRow(appData.banks.indexOf(b), b);
+      });
+    }
+
+    // Mistake collection banks
+    if (mistakeBanks.length) {
+      html += '<div class="text-sm text-secondary mb-8 mt-8">⭐ 易错题集</div>';
+      mistakeBanks.forEach(b => {
+        html += renderBankRow(appData.banks.indexOf(b), b);
+      });
+    }
+
+    container.innerHTML = html;
+  }
+
+  function renderBankRow(idx, bank) {
+    const typeTags = Object.entries(bank.byType || {})
+      .map(([t, c]) => `<span class="tag">${TYPE_LABELS[t]||t} ${c}</span>`).join('');
+    const catBadge = bank.isMistakeCollection ? ' <span style="background:#fff3cd;padding:1px 6px;border-radius:6px;font-size:0.7rem;">易错</span>' : '';
+    return `<div class="bank-item" style="${bank.isMistakeCollection ? 'border-left:3px solid #d9773b;' : ''}">
+      <div class="flex-between">
+        <div>
+          <div class="name">${escapeHTML(bank.name)}${catBadge}</div>
+          <div class="info">共 ${bank.questions.length} 题 | ${new Date(bank.createdAt).toLocaleDateString()}</div>
+          <div style="margin-top:3px;">${typeTags}</div>
+        </div>
+      </div>
+      <div class="actions">
+        <select onchange="moveBankToCategory(${idx}, this.value)" style="padding:4px 8px;border-radius:8px;border:1.5px solid var(--border);font-size:0.78rem;" onclick="event.stopPropagation();">
+          <option value="">移至分类...</option>
+          ${appData.categories.map(c => `<option value="${c.id}" ${bank.categoryId === c.id ? 'selected' : ''}>${escapeHTML(c.name)}</option>`).join('')}
+          <option value="_none_" ${!bank.categoryId ? 'selected' : ''}>无分类</option>
+        </select>
+        <button class="btn btn-sm" onclick="renameBank(${idx})">✏️ 重命名</button>
+        <button class="btn btn-sm" onclick="viewBankQuestions(${idx})">📋 题目</button>
+        <button class="btn btn-sm btn-danger" onclick="deleteBank(${idx})">🗑 删除</button>
+      </div>
+      <div id="bank-questions-${idx}" style="display:none;margin-top:8px;"></div>
+    </div>`;
+  }
+
+  function renameBank(idx) {
+    const bank = appData.banks[idx];
+    if (!bank) return;
+    const newName = prompt('输入新名称：', bank.name);
+    if (newName && newName.trim()) {
+      bank.name = newName.trim();
+      saveData();
+      renderBankList();
+      toast('已重命名');
+    }
+  }
+
+  function deleteBank(idx) {
+    showConfirm(`确定删除题库「${appData.banks[idx].name}」？此操作不可恢复。`, () => {
+      appData.banks.splice(idx, 1);
+      saveData();
+      renderBankList();
+      toast('已删除');
+    });
+  }
+
+  // ========================================================================
+  //  CATEGORY MANAGEMENT
+  // ========================================================================
+  function renderCategoryDropdown() {
+    const sel = $('bank-category');
+    if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">无分类</option>' +
+      appData.categories.map(c => `<option value="${c.id}" ${c.id===cur?'selected':''}>${escapeHTML(c.name)}</option>`).join('');
+  }
+
+  function addCategory() {
+    const input = document.getElementById('new-cat-input');
+    const name = (input ? input.value : '').trim();
+    if (!name) return toast('请输入分类名称');
+    if (appData.categories.some(c => c.name === name)) return toast('分类名称已存在');
+    appData.categories.push({ id: uid(), name, createdAt: new Date().toISOString() });
+    saveData();
+    if (input) input.value = '';
+    renderBankList();
+    toast(`✅ 分类「${name}」已创建`);
+  }
+
+  function renameCategory(id) {
+    const cat = appData.categories.find(c => c.id === id);
+    if (!cat) return;
+    const newName = prompt('输入新名称：', cat.name);
+    if (newName && newName.trim()) {
+      cat.name = newName.trim();
+      saveData();
+      renderBankList();
+      toast('已重命名');
+    }
+  }
+
+  function deleteCategory(id) {
+    const cat = appData.categories.find(c => c.id === id);
+    if (!cat) return;
+    const bankCount = appData.banks.filter(b => b.categoryId === id).length;
+    showConfirm(`确定删除分类「${cat.name}」？${bankCount>0?'（内含'+bankCount+'个题库将变为未分类）':''}`, () => {
+      appData.categories = appData.categories.filter(c => c.id !== id);
+      appData.banks.forEach(b => { if (b.categoryId === id) b.categoryId = null; });
+      saveData();
+      renderBankList();
+      toast('已删除分类');
+    });
+  }
+
+  function toggleCategory(id) {
+    const body = document.getElementById('cat-body-'+id);
+    const arrow = document.getElementById('cat-arrow-'+id);
+    if (!body || !arrow) return;
+    if (body.style.display === 'none') { body.style.display = 'block'; arrow.textContent = '▼'; }
+    else { body.style.display = 'none'; arrow.textContent = '▶'; }
+  }
+
+  function moveBankToCategory(bankIdx, catId) {
+    if (!catId) return;
+    if (catId === '_none_') { appData.banks[bankIdx].categoryId = null; }
+    else { appData.banks[bankIdx].categoryId = catId; }
+    saveData();
+    renderBankList();
+    toast('✅ 已移动');
+  }
+
+  // ========================================================================
+  //  MISTAKE COLLECTION
+  // ========================================================================
+  function getMistakeBank() {
+    let mb = appData.banks.find(b => b.isMistakeCollection);
+    if (!mb) {
+      mb = {
+        id: uid(), name: MISTAKE_BANK_NAME, createdAt: new Date().toISOString(),
+        questions: [], questionCount: 0, byType: {},
+        categoryId: null, isMistakeCollection: true
+      };
+      appData.banks.push(mb);
+      saveData();
+    }
+    return mb;
+  }
+
+  function addToMistakes() {
+    if (!quizState || quizState.currentIdx >= quizState.questions.length) return;
+    const q = quizState.questions[quizState.currentIdx];
+    const mb = getMistakeBank();
+    // Check duplicate by stem
+    if (mb.questions.some(mq => mq.stem === q.stem && mq.type === q.type)) {
+      return toast('⚠️ 此题已在易错题集中');
+    }
+    const copy = {
+      id: genQuestionId(), type: q.type, number: mb.questions.length + 1,
+      stem: q.stem, answer: q.answer, explanation: q.explanation || '',
+      options: [...(q.options||[])], raw: q.raw||'',
+      chapterName: q.chapterName || '', bankName: q.bankName || '', bankIdx: -1
+    };
+    mb.questions.push(copy);
+    mb.questionCount = mb.questions.length;
+    mb.byType[copy.type] = (mb.byType[copy.type] || 0) + 1;
+    saveData();
+    toast('⭐ 已加入易错题！');
+  }
+
+  function removeFromMistakes(bankIdx, qIdx) {
+    const bank = appData.banks[bankIdx];
+    if (!bank || !bank.isMistakeCollection) return;
+    showConfirm('确定从易错题集中移除这道题？', () => {
+      bank.questions.splice(qIdx, 1);
+      bank.questionCount = bank.questions.length;
+      bank.byType = {};
+      bank.questions.forEach(q => { bank.byType[q.type] = (bank.byType[q.type]||0)+1; });
+      saveData();
+      viewBankQuestions(bankIdx);
+      renderBankList();
+      toast('已移除');
+    });
+  }
+
+  function viewBankQuestions(idx) {
+    const bank = appData.banks[idx];
+    const container = $('bank-questions-' + idx);
+    const isVisible = container.style.display !== 'none';
+    if (isVisible) { container.style.display = 'none'; return; }
+
+    container.style.display = 'block';
+    container.innerHTML = bank.questions.map((q, qi) => {
+      const editBtn = `<button class="btn btn-sm" onclick="editQuestion(${idx}, ${qi})">✏️ 编辑</button>`;
+      const removeBtn = bank.isMistakeCollection
+        ? `<button class="btn btn-sm btn-danger" onclick="removeFromMistakes(${idx}, ${qi})">🗑</button>`
+        : '';
+      return `<div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:4px;background:#fff;">
+        <div style="font-size:0.78rem;color:var(--secondary);display:flex;justify-content:space-between;">
+          <span>${TYPE_LABELS[q.type] || q.type} · #${q.number}</span>
+          <span style="display:flex;gap:4px;">${editBtn}${removeBtn}</span>
+        </div>
+        <div style="font-size:0.84rem;margin-top:2px;">${escapeHTML(q.stem.substring(0, 120))}${q.stem.length > 120 ? '…' : ''}</div>
+      </div>`;
+    }).join('');
+  }
+
+  function editQuestion(bankIdx, qIdx) {
+    const q = appData.banks[bankIdx].questions[qIdx];
+    editingQuestion = { bankIdx, qIdx };
+
+    $('edit-type').innerHTML = Object.entries(TYPE_LABELS)
+      .map(([k, v]) => `<option value="${k}" ${k === q.type ? 'selected' : ''}>${v}</option>`).join('');
+
+    $('edit-stem').value = q.stem;
+    $('edit-answer').value = q.answer;
+    $('edit-explanation').value = q.explanation || '';
+
+    const optField = $('edit-options-field');
+    if (q.type === 'choice') {
+      optField.style.display = 'block';
+      $('edit-options').value = q.options.join('\n');
+    } else {
+      optField.style.display = 'none';
+    }
+
+    // Update when type changes
+    $('edit-type').onchange = () => {
+      if ($('edit-type').value === 'choice') {
+        optField.style.display = 'block';
+      } else {
+        optField.style.display = 'none';
+      }
+    };
+
+    $('edit-modal').style.display = 'flex';
+  }
+
+  function closeEditModal() {
+    $('edit-modal').style.display = 'none';
+    editingQuestion = null;
+  }
+
+  function saveEdit() {
+    if (!editingQuestion) return;
+    const { bankIdx, qIdx } = editingQuestion;
+    const q = appData.banks[bankIdx].questions[qIdx];
+    q.type = $('edit-type').value;
+    q.stem = $('edit-stem').value.trim();
+    q.answer = $('edit-answer').value.trim();
+    q.explanation = $('edit-explanation').value.trim();
+    if (q.type === 'choice') {
+      q.options = $('edit-options').value.split('\n').map(s => s.trim()).filter(Boolean);
+    } else {
+      q.options = [];
+    }
+    saveData();
+    closeEditModal();
+    viewBankQuestions(bankIdx);
+    toast('✅ 已保存修改');
+  }
+
+  // ========================================================================
+  //  QUIZ SETTINGS
+  // ========================================================================
+  function renderQuizSettings() {
+    const bankSelect = $('bank-select');
+    if (!appData.banks.length) {
+      bankSelect.innerHTML = '<div class="text-secondary text-sm">暂无题库，请先导入题目</div>';
+      $('quiz-count').textContent = '';
+      return;
+    }
+
+    let html = '';
+    // Category groups with "select all" support
+    appData.categories.forEach(cat => {
+      const catBanks = appData.banks.filter(b => b.categoryId === cat.id);
+      if (!catBanks.length) return;
+      html += `<div style="margin-top:8px;font-size:0.82rem;font-weight:600;color:var(--secondary);">
+        📁 ${escapeHTML(cat.name)}
+        <button class="btn btn-sm" style="font-size:0.7rem;padding:2px 8px;margin-left:4px;" onclick="toggleCategoryBanks('cat-${cat.id}')">全选/取消</button>
+      </div>`;
+      html += `<div id="cat-${cat.id}">`;
+      catBanks.forEach(b => {
+        const i = appData.banks.indexOf(b);
+        html += `<label class="check-item"><input type="checkbox" value="${i}" checked> ${escapeHTML(b.name)} (${b.questions.length}题)</label>`;
+      });
+      html += '</div>';
+    });
+
+    // Uncategorized
+    const uncat = appData.banks.filter(b => !b.categoryId && !b.isMistakeCollection);
+    if (uncat.length) {
+      html += '<div style="margin-top:8px;font-size:0.82rem;font-weight:600;color:var(--secondary);">📂 未分类</div>';
+      uncat.forEach(b => {
+        const i = appData.banks.indexOf(b);
+        html += `<label class="check-item"><input type="checkbox" value="${i}" checked> ${escapeHTML(b.name)} (${b.questions.length}题)</label>`;
+      });
+    }
+
+    // Mistake collections
+    const mistakes = appData.banks.filter(b => b.isMistakeCollection);
+    if (mistakes.length) {
+      html += '<div style="margin-top:8px;font-size:0.82rem;font-weight:600;color:var(--secondary);">⭐ 易错题集</div>';
+      mistakes.forEach(b => {
+        const i = appData.banks.indexOf(b);
+        html += `<label class="check-item"><input type="checkbox" value="${i}" checked> ${escapeHTML(b.name)} (${b.questions.length}题)</label>`;
+      });
+    }
+
+    bankSelect.innerHTML = html || '<div class="text-secondary text-sm">暂无题库，请先导入题目</div>';
+
+    updateQuizCount();
+    // Re-attach change listeners
+    bankSelect.querySelectorAll('input[type="checkbox"]').forEach(cb => cb.addEventListener('change', updateQuizCount));
+    $('type-select').querySelectorAll('input[type="checkbox"]').forEach(cb => cb.addEventListener('change', updateQuizCount));
+    // Radio select styling
+    document.querySelectorAll('input[name="quiz-mode"]').forEach(r => {
+      r.addEventListener('change', () => {
+        document.querySelectorAll('input[name="quiz-mode"]').forEach(x =>
+          x.closest('.check-item').classList.toggle('selected', x.checked));
+      });
+    });
+    // Initial styling
+    document.querySelectorAll('input[name="quiz-mode"]').forEach(x =>
+      x.closest('.check-item').classList.toggle('selected', x.checked));
+  }
+
+  function toggleCategoryBanks(containerId) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    const cbs = el.querySelectorAll('input[type="checkbox"]');
+    const allChecked = [...cbs].every(cb => cb.checked);
+    cbs.forEach(cb => { cb.checked = !allChecked; cb.dispatchEvent(new Event('change')); });
+  }
+
+  function updateQuizCount() {
+    const count = getFilteredQuestions().length;
+    $('quiz-count').textContent = count > 0 ? `📊 共 ${count} 题待练习` : '⚠️ 没有匹配的题目，请调整筛选条件';
+  }
+
+  function getFilteredQuestions() {
+    const selectedBanks = [];
+    $('bank-select').querySelectorAll('input[type="checkbox"]:checked').forEach(cb => {
+      selectedBanks.push(parseInt(cb.value));
+    });
+    const selectedTypes = [];
+    $('type-select').querySelectorAll('input[type="checkbox"]:checked').forEach(cb => {
+      selectedTypes.push(cb.value);
+    });
+
+    let questions = [];
+    for (const bi of selectedBanks) {
+      if (appData.banks[bi]) {
+        questions.push(...appData.banks[bi].questions.map(q => ({ ...q, bankName: appData.banks[bi].name, bankIdx: bi })));
+      }
+    }
+    questions = questions.filter(q => selectedTypes.includes(q.type));
+    return questions;
+  }
+
+  // ========================================================================
+  //  QUIZ ENGINE
+  // ========================================================================
+  function startQuiz() {
+    let questions = getFilteredQuestions();
+    if (!questions.length) return toast('没有匹配的题目');
+
+    const mode = document.querySelector('input[name="quiz-mode"]:checked').value;
+    if (mode === 'random') shuffleArray(questions);
+
+    quizState = {
+      questions: questions,
+      mode: mode,
+      currentIdx: 0,
+      correct: 0,
+      wrong: 0,
+      skipped: 0,
+      answers: [], // { correct: bool| null, skipped: bool, userAnswer: string|null }
+      feedbackShown: false,
+      finished: false,
+      excludedTypes: ['short-answer', 'glossary'] // these don't count in accuracy
+    };
+
+    // Initialize answers tracking
+    questions.forEach(() => quizState.answers.push({ correct: null, skipped: false, userAnswer: null, revealed: false }));
+
+    $('quiz-settings').style.display = 'none';
+    $('quiz-active').style.display = 'block';
+    $('quiz-results').style.display = 'none';
+
+    renderQuestion();
+  }
+
+  function renderQuestion() {
+    if (!quizState || quizState.currentIdx >= quizState.questions.length) {
+      finishQuiz();
+      return;
+    }
+
+    const q = quizState.questions[quizState.currentIdx];
+    const idx = quizState.currentIdx;
+    const total = quizState.questions.length;
+
+    $('q-progress').textContent = `第 ${idx + 1} / ${total} 题`;
+    $('q-progress-bar').style.width = ((idx) / total * 100) + '%';
+    $('q-type-badge').textContent = TYPE_LABELS[q.type] || q.type;
+
+    // Stats
+    $('q-correct').textContent = quizState.correct;
+    $('q-wrong').textContent = quizState.wrong;
+    $('q-skipped').textContent = quizState.skipped;
+
+    // Stem
+    let stemHtml = escapeHTML(q.stem);
+    // For fill-blank: replace ___ with styled spans
+    if (q.type === 'fill-blank') {
+      stemHtml = stemHtml.replace(/_{3,}|〔\s*〕|\(\s*\)/g, '<span class="blank-underline">​</span>');
+    }
+    $('q-stem').innerHTML = stemHtml;
+
+    // Hide all answer areas
+    $('q-choice').style.display = 'none';
+    $('q-fill').style.display = 'none';
+    $('q-tf').style.display = 'none';
+    $('q-reveal').style.display = 'none';
+    $('q-feedback"></div>
+
+          <div class="q-nav">
+            <button class="btn btn-sm" onclick="endQuiz()">🏁 结束练习</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Quiz results -->
+      <div id="quiz-results" style="display:none;">
+        <div class="card" style="text-align:center;">
+          <div style="font-size:2.5rem;font-weight:700;color:var(--primary);" id="result-score">--</div>
+          <div style="margin:8px 0;font-size:0.9rem;color:var(--secondary);" id="result-detail"></div>
+          <div class="toolbar" style="justify-content:center;margin-top:12px;">
+            <button class="btn btn-primary" onclick="backToQuizSettings()">返回设置</button>
+            <button class="btn" onclick="restartSameQuiz()">🔄 再来一次</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== TAB 3: History ===== -->
+    <div class="panel" id="tab-history">
+      <div class="card">
+        <div class="flex-between">
+          <div class="card-title" style="margin-bottom:0;">📊 练习记录</div>
+          <button class="btn btn-sm btn-danger" onclick="clearHistory()">🗑 清空</button>
+        </div>
+      </div>
+      <div id="history-list"></div>
+    </div>
+  </div>
+
+  <!-- ===== Modal: Edit Question ===== -->
+  <div id="edit-modal" class="modal-overlay" style="display:none;">
+    <div class="modal">
+      <h3>✏️ 编辑题目</h3>
+      <div class="field">
+        <label>题型</label>
+        <select id="edit-type" style="width:100%;padding:8px;border-radius:8px;border:1.5px solid var(--border);font-size:0.9rem;"></select>
+      </div>
+      <div class="field">
+        <label>题干</label>
+        <textarea id="edit-stem" rows="3" style="font-size:0.86rem;"></textarea>
+      </div>
+      <div id="edit-options-field" class="field" style="display:none;">
+        <label>选项（每行一个）</label>
+        <textarea id="edit-options" rows="4" style="font-size:0.86rem;"></textarea>
+      </div>
+      <div class="field">
+        <label>答案</label>
+        <input type="text" id="edit-answer">
+      </div>
+      <div class="field">
+        <label>解析</label>
+        <textarea id="edit-explanation" rows="2" style="font-size:0.86rem;"></textarea>
+      </div>
+      <div class="toolbar" style="justify-content:flex-end;">
+        <button class="btn btn-sm" onclick="closeEditModal()">取消</button>
+        <button class="btn btn-primary btn-sm" onclick="saveEdit()">保存</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ===== Modal: Confirm ===== -->
+  <div id="confirm-modal" class="modal-overlay" style="display:none;">
+    <div class="modal" style="text-align:center;">
+      <div id="confirm-message" style="margin-bottom:14px;font-size:0.92rem;"></div>
+      <div class="toolbar" style="justify-content:center;">
+        <button class="btn btn-sm" onclick="closeConfirm()">取消</button>
+        <button class="btn btn-sm btn-danger" id="confirm-btn" onclick="">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast"></div>
+
+  <script>
+  // ========================================================================
+  //  DATA
+  // ========================================================================
+  const STORE_KEY = 'bio_quiz_v3';
+  let appData = { banks: [], categories: [], history: [] };
+  let quizState = null; // current quiz session state
+  let pendingParse = null; // parsed questions awaiting save
+  let editingQuestion = null; // { bankIdx, qIdx }
+  const MISTAKE_BANK_NAME = '⭐ 易错题';
+
+  // ========================================================================
+  //  UTILITY
+  // ========================================================================
+  function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+  function $(id) { return document.getElementById(id); }
+
+  function toast(msg) {
+    const t = $('toast'); t.textContent = msg; t.classList.add('show');
+    clearTimeout(t._tid); t._tid = setTimeout(() => t.classList.remove('show'), 2000);
+  }
+
+  function escapeHTML(s) {
+    const d = document.createElement('div'); d.textContent = s; return d.innerHTML;
+  }
+
+  function shuffleArray(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+  }
+
+  function showConfirm(msg, onConfirm) {
+    $('confirm-message').textContent = msg;
+    const btn = $('confirm-btn');
+    btn._onConfirm = onConfirm;
+    btn.onclick = () => { btn._onConfirm(); closeConfirm(); };
+    $('confirm-modal').style.display = 'flex';
+  }
+  function closeConfirm() { $('confirm-modal').style.display = 'none'; }
+
+  function genQuestionId() { return uid(); }
+
+  // ========================================================================
+  //  PARSER
+  // ========================================================================
+  function parseText(rawText) {
+    const typeNames = ['选择题', '填空题', '简答题', '判断题', '名词解释'];
+    const typeMap = {
+      '选择题': 'choice', '填空题': 'fill-blank', '判断题': 'true-false',
+      '简答题': 'short-answer', '名词解释': 'glossary'
+    };
+    const questions = [];
+
+    // Normalize: ensure newlines before type headers
+    let text = rawText.replace(/\r\n/g, '\n');
+    typeNames.forEach(h => {
+      text = text.replace(new RegExp('([^\\n])(' + h + ')', 'g'), '$1\n$2');
+    });
+
+    // Split by type headers
+    const headerRe = new RegExp('(?:^|\\n)\\s*(' + typeNames.join('|') + ')\\s*(?:\\n|$)', 'g');
+    const parts = text.split(headerRe);
+    // parts: [before, "选择题", content, "填空题", content, ...]
+
+    for (let i = 1; i < parts.length; i += 2) {
+      const cnType = parts[i].trim();
+      const content = (parts[i + 1] || '').trim();
+      if (!content) continue;
+      const qs = parseQuestionsOfType(content, typeMap[cnType] || 'choice');
+      questions.push(...qs);
+    }
+
+    return questions;
+  }
+
+  function parseQuestionsOfType(content, type) {
+    const questions = [];
+    // Also split on full-width period
+    const numRe = /(?:^|\n)(\d+)[\.\．]\s*/g;
+    const blocks = [];
+    let lastIdx = 0, lastNum = '';
+    let m;
+    while ((m = numRe.exec(content)) !== null) {
+      if (lastNum) {
+        blocks.push({ num: parseInt(lastNum), text: content.substring(lastIdx, m.index).trim() });
+      }
+      lastNum = m[1];
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastNum) {
+      blocks.push({ num: parseInt(lastNum), text: content.substring(lastIdx).trim() });
+    }
+
+    for (const block of blocks) {
+      const q = parseSingleQuestion(type, block.text, block.num);
+      if (q) questions.push(q);
+    }
+    return questions;
+  }
+
+  function parseSingleQuestion(type, text, num) {
+    const q = {
+      id: genQuestionId(),
+      type: type,
+      number: num,
+      stem: text,
+      answer: '',
+      explanation: '',
+      options: [],
+      raw: text
+    };
+
+    if (type === 'glossary') {
+      // 名词解释: split on first full-width colon
+      const ci = text.indexOf('：');
+      if (ci > 0) {
+        q.stem = text.substring(0, ci).trim();
+        q.answer = text.substring(ci + 1).trim();
+      }
+      return q;
+    }
+
+    // Extract 答案 and 解析 before truncating remaining
+    let remaining = text;
+    // First, find 答案 in the full text
+    const ansMatch = remaining.match(/答案[：:]\s*([^\n]+)/);
+    if (ansMatch) {
+      q.answer = ansMatch[1].trim();
+    }
+    // Then find 解析 (may come after 答案, on same or next line)
+    const expMatch = remaining.match(/解析[：:]\s*([^\n]+(?:\n[^\n]+)*?)\s*$/);
+    if (expMatch) {
+      q.explanation = expMatch[1].trim();
+    }
+    // Now truncate remaining to before the first answer marker
+    const ansPos = remaining.search(/答案[：:]/);
+    if (ansPos >= 0) {
+      remaining = remaining.substring(0, ansPos).trim();
+    }
+    // Also truncate any trailing 解析 text (if no 答案 marker)
+    const expPos = remaining.search(/解析[：:]/);
+    if (expPos >= 0) {
+      remaining = remaining.substring(0, expPos).trim();
+    }
+
+    if (type === 'choice') {
+      // Extract options: A-F letters followed by content
+      const optLetters = ['A','B','C','D','E','F'];
+      const optPositions = [];
+      // Find positions where a standalone option letter appears
+      for (let i = 0; i < remaining.length; i++) {
+        const ch = remaining[i];
+        if (optLetters.includes(ch)) {
+          // Check it's an option marker (preceded by space or start of string, or Chinese char)
+          const prev = i > 0 ? remaining[i-1] : ' ';
+          if (prev === ' ' || /[一-鿿]/.test(prev) || /[\n\r]/.test(prev)) {
+            // Check it's followed by content (not just end of string)
+            if (i + 1 < remaining.length && remaining[i+1] !== '') {
+              optPositions.push(i);
+            }
+          }
+        }
+      }
+
+      if (optPositions.length >= 2) {
+        q.stem = remaining.substring(0, optPositions[0]).trim();
+        for (let j = 0; j < optPositions.length; j++) {
+          const start = optPositions[j];
+          const end = j < optPositions.length - 1 ? optPositions[j+1] : remaining.length;
+          let opt = remaining.substring(start, end).trim();
+          if (opt) q.options.push(opt);
+        }
+      } else {
+        q.stem = remaining;
+      }
+    } else if (type === 'true-false') {
+      q.stem = remaining.replace(/\([\s\S]*?\)$/, '').trim();
+    } else if (type === 'short-answer') {
+      // No 答案: marker — try to separate stem from answer
+      q.stem = '';
+      q.answer = remaining;
+      const lines = remaining.split('\n').filter(s => s.trim());
+      if (lines.length >= 2) {
+        q.stem = lines[0].trim();
+        q.answer = lines.slice(1).join('\n').trim();
+      } else {
+        const numMatch = remaining.match(/[（(]\d+[）)]/);
+        if (numMatch && numMatch.index > 4) {
+          q.stem = remaining.substring(0, numMatch.index).trim();
+          q.answer = remaining.substring(numMatch.index).trim();
+        } else {
+          q.stem = '题目：';
+        }
+      }
+    } else if (type === 'fill-blank') {
+      q.stem = remaining;
+    }
+
+    return q;
+  }
+
+  // ========================================================================
+  //  STORAGE
+  // ========================================================================
+  function loadData() {
+    try {
+      const raw = localStorage.getItem(STORE_KEY);
+      if (raw) {
+        appData = JSON.parse(raw);
+        if (!appData.banks) appData.banks = [];
+        if (!appData.history) appData.history = [];
+        if (!appData.categories) appData.categories = [];
+        // Ensure old banks have categoryId
+        appData.banks.forEach(b => { if (!b.categoryId) b.categoryId = null; });
+      }
+    } catch(e) { console.warn('Load error', e); }
+    // Migrate old data from v2
+    if (!appData.banks.length && !appData.categories.length) {
+      try {
+        const old = localStorage.getItem('bio_quiz_v2');
+        if (old) { const d = JSON.parse(old); if (d.banks) appData.banks = d.banks.map(b => ({...b, categoryId: null})); if (d.history) appData.history = d.history; saveData(); localStorage.removeItem('bio_quiz_v2'); }
+      } catch(e) {}
+    }
+  }
+  function saveData() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(appData)); } catch(e) {}
+  }
+
+  // ========================================================================
+  //  UI HELPERS
+  // ========================================================================
+  function switchPanel(id) {
+    document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
+    document.getElementById(id).classList.add('active');
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.querySelector(`.tab[data-panel="${id}"]`).classList.add('active');
+    if (id === 'tab-banks') renderBankList();
+    if (id === 'tab-history') renderHistory();
+    if (id === 'tab-quiz') renderQuizSettings();
+  }
+
+  // ========================================================================
+  //  BANK MANAGEMENT
+  // ========================================================================
+  const TYPE_LABELS = {
+    'choice': '选择题', 'fill-blank': '填空题', 'true-false': '判断题',
+    'short-answer': '简答题', 'glossary': '名词解释'
+  };
+
+  function parseImport() {
+    const text = $('input-text').value.trim();
+    if (!text) return toast('请先粘贴题目内容');
+    const name = $('bank-name').value.trim() || '未命名题库';
+    const questions = parseText(text);
+    if (questions.length === 0) return toast('未能解析出题目，请检查格式');
+
+    // Show preview
+    const byType = {};
+    questions.forEach(q => { byType[q.type] = (byType[q.type] || 0) + 1; });
+    const summary = Object.entries(byType).map(([t, c]) => `${TYPE_LABELS[t]||t}: ${c}题`).join(' | ');
+    $('parse-preview').innerHTML = `✅ 解析出 <strong>${questions.length}</strong> 题：${summary}`;
+    pendingParse = { name, questions };
+    $('btn-save').disabled = false;
+    toast(`解析完成，共 ${questions.length} 题`);
+  }
+
+  function saveBankFromParse() {
+    if (!pendingParse) return toast('请先解析文本');
+    const catId = $('bank-category').value || null;
+    const catName = catId ? (appData.categories.find(c => c.id === catId)||{}).name : null;
+    const bank = {
+      id: uid(),
+      name: pendingParse.name,
+      createdAt: new Date().toISOString(),
+      questions: pendingParse.questions,
+      questionCount: pendingParse.questions.length,
+      byType: {},
+      categoryId: catId,
+      isMistakeCollection: false
+    };
+    pendingParse.questions.forEach(q => {
+      bank.byType[q.type] = (bank.byType[q.type] || 0) + 1;
+    });
+    appData.banks.push(bank);
+    saveData();
+    $('input-text').value = '';
+    $('bank-name').value = '';
+    $('parse-preview').innerHTML = '';
+    $('btn-save').disabled = true;
+    pendingParse = null;
+    toast(`✅ 题库「${bank.name}」已保存`);
+    renderBankList();
+  }
+
+  function renderBankList() {
+    const container = $('bank-list');
+    // Also update category dropdown in import section
+    renderCategoryDropdown();
+
+    if (!appData.banks.length && !appData.categories.length) {
+      container.innerHTML = '<div class="empty-state">📭 暂无题库，请在上方导入</div>';
+      return;
+    }
+
+    let html = '<div class="card-title mb-8">📖 我的题库</div>';
+
+    // Category management section
+    html += '<div style="margin-bottom:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">';
+    html += '<input type="text" id="new-cat-input" placeholder="新建分类名称" style="flex:1;min-width:120px;font-size:0.84rem;padding:6px 10px;">';
+    html += '<button class="btn btn-sm btn-primary" onclick="addCategory()">+ 新建分类</button>';
+    html += '</div>';
+
+    // Show categories as folder groups
+    const uncategorizedBanks = appData.banks.filter(b => !b.categoryId && !b.isMistakeCollection);
+    const mistakeBanks = appData.banks.filter(b => b.isMistakeCollection);
+
+    // Render each category
+    appData.categories.forEach(cat => {
+      const catBanks = appData.banks.filter(b => b.categoryId === cat.id);
+      html += '<div style="border:1.5px solid var(--border);border-radius:10px;margin-bottom:8px;overflow:hidden;">';
+      html += `<div style="background:#f0ede8;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;cursor:pointer;" onclick="toggleCategory('${cat.id}')">`;
+      html += `<span>📁 <strong>${escapeHTML(cat.name)}</strong> <span class="text-sm text-secondary">(${catBanks.length}个题库 | ${catBanks.reduce((s,b)=>s+b.questions.length,0)}题)</span></span>`;
+      html += `<span style="display:flex;gap:4px;">`;
+      html += `<button class="btn btn-sm" onclick="event.stopPropagation();renameCategory('${cat.id}')">✏️</button>`;
+      html += `<button class="btn btn-sm btn-danger" onclick="event.stopPropagation();deleteCategory('${cat.id}')">🗑</button>`;
+      html += `<span id="cat-arrow-${cat.id}" style="transition:0.2s;">▼</span></span></div>`;
+      html += `<div id="cat-body-${cat.id}" style="display:block;">`;
+      catBanks.forEach(b => {
+        const idx = appData.banks.indexOf(b);
+        html += renderBankRow(idx, b);
+      });
+      if (!catBanks.length) html += '<div class="text-sm text-secondary" style="padding:10px 14px;">此分类下暂无题库</div>';
+      html += '</div></div>';
+    });
+
+    // Uncategorized banks
+    if (uncategorizedBanks.length) {
+      html += '<div class="text-sm text-secondary mb-8 mt-8">📂 未分类</div>';
+      uncategorizedBanks.forEach(b => {
+        html += renderBankRow(appData.banks.indexOf(b), b);
+      });
+    }
+
+    // Mistake collection banks
+    if (mistakeBanks.length) {
+      html += '<div class="text-sm text-secondary mb-8 mt-8">⭐ 易错题集</div>';
+      mistakeBanks.forEach(b => {
+        html += renderBankRow(appData.banks.indexOf(b), b);
+      });
+    }
+
+    container.innerHTML = html;
+  }
+
+  function renderBankRow(idx, bank) {
+    const typeTags = Object.entries(bank.byType || {})
+      .map(([t, c]) => `<span class="tag">${TYPE_LABELS[t]||t} ${c}</span>`).join('');
+    const catBadge = bank.isMistakeCollection ? ' <span style="background:#fff3cd;padding:1px 6px;border-radius:6px;font-size:0.7rem;">易错</span>' : '';
+    return `<div class="bank-item" style="${bank.isMistakeCollection ? 'border-left:3px solid #d9773b;' : ''}">
+      <div class="flex-between">
+        <div>
+          <div class="name">${escapeHTML(bank.name)}${catBadge}</div>
+          <div class="info">共 ${bank.questions.length} 题 | ${new Date(bank.createdAt).toLocaleDateString()}</div>
+          <div style="margin-top:3px;">${typeTags}</div>
+        </div>
+      </div>
+      <div class="actions">
+        <select onchange="moveBankToCategory(${idx}, this.value)" style="padding:4px 8px;border-radius:8px;border:1.5px solid var(--border);font-size:0.78rem;" onclick="event.stopPropagation();">
+          <option value="">移至分类...</option>
+          ${appData.categories.map(c => `<option value="${c.id}" ${bank.categoryId === c.id ? 'selected' : ''}>${escapeHTML(c.name)}</option>`).join('')}
+          <option value="_none_" ${!bank.categoryId ? 'selected' : ''}>无分类</option>
+        </select>
+        <button class="btn btn-sm" onclick="renameBank(${idx})">✏️ 重命名</button>
+        <button class="btn btn-sm" onclick="viewBankQuestions(${idx})">📋 题目</button>
+        <button class="btn btn-sm btn-danger" onclick="deleteBank(${idx})">🗑 删除</button>
+      </div>
+      <div id="bank-questions-${idx}" style="display:none;margin-top:8px;"></div>
+    </div>`;
+  }
+
+  function renameBank(idx) {
+    const bank = appData.banks[idx];
+    if (!bank) return;
+    const newName = prompt('输入新名称：', bank.name);
+    if (newName && newName.trim()) {
+      bank.name = newName.trim();
+      saveData();
+      renderBankList();
+      toast('已重命名');
+    }
+  }
+
+  function deleteBank(idx) {
+    showConfirm(`确定删除题库「${appData.banks[idx].name}」？此操作不可恢复。`, () => {
+      appData.banks.splice(idx, 1);
+      saveData();
+      renderBankList();
+      toast('已删除');
+    });
+  }
+
+  // ========================================================================
+  //  CATEGORY MANAGEMENT
+  // ========================================================================
+  function renderCategoryDropdown() {
+    const sel = $('bank-category');
+    if (!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">无分类</option>' +
+      appData.categories.map(c => `<option value="${c.id}" ${c.id===cur?'selected':''}>${escapeHTML(c.name)}</option>`).join('');
+  }
+
+  function addCategory() {
+    const input = document.getElementById('new-cat-input');
+    const name = (input ? input.value : '').trim();
+    if (!name) return toast('请输入分类名称');
+    if (appData.categories.some(c => c.name === name)) return toast('分类名称已存在');
+    appData.categories.push({ id: uid(), name, createdAt: new Date().toISOString() });
+    saveData();
+    if (input) input.value = '';
+    renderBankList();
+    toast(`✅ 分类「${name}」已创建`);
+  }
+
+  function renameCategory(id) {
+    const cat = appData.categories.find(c => c.id === id);
+    if (!cat) return;
+    const newName = prompt('输入新名称：', cat.name);
+    if (newName && newName.trim()) {
+      cat.name = newName.trim();
+      saveData();
+      renderBankList();
+      toast('已重命名');
+    }
+  }
+
+  function deleteCategory(id) {
+    const cat = appData.categories.find(c => c.id === id);
+    if (!cat) return;
+    const bankCount = appData.banks.filter(b => b.categoryId === id).length;
+    showConfirm(`确定删除分类「${cat.name}」？${bankCount>0?'（内含'+bankCount+'个题库将变为未分类）':''}`, () => {
+      appData.categories = appData.categories.filter(c => c.id !== id);
+      appData.banks.forEach(b => { if (b.categoryId === id) b.categoryId = null; });
+      saveData();
+      renderBankList();
+      toast('已删除分类');
+    });
+  }
+
+  function toggleCategory(id) {
+    const body = document.getElementById('cat-body-'+id);
+    const arrow = document.getElementById('cat-arrow-'+id);
+    if (!body || !arrow) return;
+    if (body.style.display === 'none') { body.style.display = 'block'; arrow.textContent = '▼'; }
+    else { body.style.display = 'none'; arrow.textContent = '▶'; }
+  }
+
+  function moveBankToCategory(bankIdx, catId) {
+    if (!catId) return;
+    if (catId === '_none_') { appData.banks[bankIdx].categoryId = null; }
+    else { appData.banks[bankIdx].categoryId = catId; }
+    saveData();
+    renderBankList();
+    toast('✅ 已移动');
+  }
+
+  // ========================================================================
+  //  MISTAKE COLLECTION
+  // ========================================================================
+  function getMistakeBank() {
+    let mb = appData.banks.find(b => b.isMistakeCollection);
+    if (!mb) {
+      mb = {
+        id: uid(), name: MISTAKE_BANK_NAME, createdAt: new Date().toISOString(),
+        questions: [], questionCount: 0, byType: {},
+        categoryId: null, isMistakeCollection: true
+      };
+      appData.banks.push(mb);
+      saveData();
+    }
+    return mb;
+  }
+
+  function addToMistakes() {
+    if (!quizState || quizState.currentIdx >= quizState.questions.length) return;
+    const q = quizState.questions[quizState.currentIdx];
+    const mb = getMistakeBank();
+    // Check duplicate by stem
+    if (mb.questions.some(mq => mq.stem === q.stem && mq.type === q.type)) {
+      return toast('⚠️ 此题已在易错题集中');
+    }
+    const copy = {
+      id: genQuestionId(), type: q.type, number: mb.questions.length + 1,
+      stem: q.stem, answer: q.answer, explanation: q.explanation || '',
+      options: [...(q.options||[])], raw: q.raw||'',
+      chapterName: q.chapterName || '', bankName: q.bankName || '', bankIdx: -1
+    };
+    mb.questions.push(copy);
+    mb.questionCount = mb.questions.length;
+    mb.byType[copy.type] = (mb.byType[copy.type] || 0) + 1;
+    saveData();
+    toast('⭐ 已加入易错题！');
+  }
+
+  function removeFromMistakes(bankIdx, qIdx) {
+    const bank = appData.banks[bankIdx];
+    if (!bank || !bank.isMistakeCollection) return;
+    showConfirm('确定从易错题集中移除这道题？', () => {
+      bank.questions.splice(qIdx, 1);
+      bank.questionCount = bank.questions.length;
+      bank.byType = {};
+      bank.questions.forEach(q => { bank.byType[q.type] = (bank.byType[q.type]||0)+1; });
+      saveData();
+      viewBankQuestions(bankIdx);
+      renderBankList();
+      toast('已移除');
+    });
+  }
+
+  function viewBankQuestions(idx) {
+    const bank = appData.banks[idx];
+    const container = $('bank-questions-' + idx);
+    const isVisible = container.style.display !== 'none';
+    if (isVisible) { container.style.display = 'none'; return; }
+
+    container.style.display = 'block';
+    container.innerHTML = bank.questions.map((q, qi) => {
+      const editBtn = `<button class="btn btn-sm" onclick="editQuestion(${idx}, ${qi})">✏️ 编辑</button>`;
+      const removeBtn = bank.isMistakeCollection
+        ? `<button class="btn btn-sm btn-danger" onclick="removeFromMistakes(${idx}, ${qi})">🗑</button>`
+        : '';
+      return `<div style="border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-bottom:4px;background:#fff;">
+        <div style="font-size:0.78rem;color:var(--secondary);display:flex;justify-content:space-between;">
+          <span>${TYPE_LABELS[q.type] || q.type} · #${q.number}</span>
+          <span style="display:flex;gap:4px;">${editBtn}${removeBtn}</span>
+        </div>
+        <div style="font-size:0.84rem;margin-top:2px;">${escapeHTML(q.stem.substring(0, 120))}${q.stem.length > 120 ? '…' : ''}</div>
+      </div>`;
+    }).join('');
+  }
+
+  function editQuestion(bankIdx, qIdx) {
+    const q = appData.banks[bankIdx].questions[qIdx];
+    editingQuestion = { bankIdx, qIdx };
+
+    $('edit-type').innerHTML = Object.entries(TYPE_LABELS)
+      .map(([k, v]) => `<option value="${k}" ${k === q.type ? 'selected' : ''}>${v}</option>`).join('');
+
+    $('edit-stem').value = q.stem;
+    $('edit-answer').value = q.answer;
+    $('edit-explanation').value = q.explanation || '';
+
+    const optField = $('edit-options-field');
+    if (q.type === 'choice') {
+      optField.style.display = 'block';
+      $('edit-options').value = q.options.join('\n');
+    } else {
+      optField.style.display = 'none';
+    }
+
+    // Update when type changes
+    $('edit-type').onchange = () => {
+      if ($('edit-type').value === 'choice') {
+        optField.style.display = 'block';
+      } else {
+        optField.style.display = 'none';
+      }
+    };
+
+    $('edit-modal').style.display = 'flex';
+  }
+
+  function closeEditModal() {
+    $('edit-modal').style.display = 'none';
+    editingQuestion = null;
+  }
+
+  function saveEdit() {
+    if (!editingQuestion) return;
+    const { bankIdx, qIdx } = editingQuestion;
+    const q = appData.banks[bankIdx].questions[qIdx];
+    q.type = $('edit-type').value;
+    q.stem = $('edit-stem').value.trim();
+    q.answer = $('edit-answer').value.trim();
+    q.explanation = $('edit-explanation').value.trim();
+    if (q.type === 'choice') {
+      q.options = $('edit-options').value.split('\n').map(s => s.trim()).filter(Boolean);
+    } else {
+      q.options = [];
+    }
+    saveData();
+    closeEditModal();
+    viewBankQuestions(bankIdx);
+    toast('✅ 已保存修改');
+  }
+
+  // ========================================================================
+  //  QUIZ SETTINGS
+  // ========================================================================
+  function renderQuizSettings() {
+    const bankSelect = $('bank-select');
+    if (!appData.banks.length) {
+      bankSelect.innerHTML = '<div class="text-secondary text-sm">暂无题库，请先导入题目</div>';
+      $('quiz-count').textContent = '';
+      return;
+    }
+
+    let html = '';
+    // Category groups with "select all" support
+    appData.categories.forEach(cat => {
+      const catBanks = appData.banks.filter(b => b.categoryId === cat.id);
+      if (!catBanks.length) return;
+      html += `<div style="margin-top:8px;font-size:0.82rem;font-weight:600;color:var(--secondary);">
+        📁 ${escapeHTML(cat.name)}
+        <button class="btn btn-sm" style="font-size:0.7rem;padding:2px 8px;margin-left:4px;" onclick="toggleCategoryBanks('cat-${cat.id}')">全选/取消</button>
+      </div>`;
+      html += `<div id="cat-${cat.id}">`;
+      catBanks.forEach(b => {
+        const i = appData.banks.indexOf(b);
+        html += `<label class="check-item"><input type="checkbox" value="${i}" checked> ${escapeHTML(b.name)} (${b.questions.length}题)</label>`;
+      });
+      html += '</div>';
+    });
+
+    // Uncategorized
+    const uncat = appData.banks.filter(b => !b.categoryId && !b.isMistakeCollection);
+    if (uncat.length) {
+      html += '<div style="margin-top:8px;font-size:0.82rem;font-weight:600;color:var(--secondary);">📂 未分类</div>';
+      uncat.forEach(b => {
+        const i = appData.banks.indexOf(b);
+        html += `<label class="check-item"><input type="checkbox" value="${i}" checked> ${escapeHTML(b.name)} (${b.questions.length}题)</label>`;
+      });
+    }
+
+    // Mistake collections
+    const mistakes = appData.banks.filter(b => b.isMistakeCollection);
+    if (mistakes.length) {
+      html += '<div style="margin-top:8px;font-size:0.82rem;font-weight:600;color:var(--secondary);">⭐ 易错题集</div>';
+      mistakes.forEach(b => {
+        const i = appData.banks.indexOf(b);
+        html += `<label class="check-item"><input type="checkbox" value="${i}" checked> ${escapeHTML(b.name)} (${b.questions.length}题)</label>`;
+      });
+    }
+
+    bankSelect.innerHTML = html || '<div class="text-secondary text-sm">暂无题库，请先导入题目</div>';
+
+    updateQuizCount();
+    // Re-attach change listeners
+    bankSelect.querySelectorAll('input[type="checkbox"]').forEach(cb => cb.addEventListener('change', updateQuizCount));
+    $('type-select').querySelectorAll('input[type="checkbox"]').forEach(cb => cb.addEventListener('change', updateQuizCount));
+    // Radio select styling
+    document.querySelectorAll('input[name="quiz-mode"]').forEach(r => {
+      r.addEventListener('change', () => {
+        document.querySelectorAll('input[name="quiz-mode"]').forEach(x =>
+          x.closest('.check-item').classList.toggle('selected', x.checked));
+      });
+    });
+    // Initial styling
+    document.querySelectorAll('input[name="quiz-mode"]').forEach(x =>
+      x.closest('.check-item').classList.toggle('selected', x.checked));
+  }
+
+  function toggleCategoryBanks(containerId) {
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    const cbs = el.querySelectorAll('input[type="checkbox"]');
+    const allChecked = [...cbs].every(cb => cb.checked);
+    cbs.forEach(cb => { cb.checked = !allChecked; cb.dispatchEvent(new Event('change')); });
+  }
+
+  function updateQuizCount() {
+    const count = getFilteredQuestions().length;
+    $('quiz-count').textContent = count > 0 ? `📊 共 ${count} 题待练习` : '⚠️ 没有匹配的题目，请调整筛选条件';
+  }
+
+  function getFilteredQuestions() {
+    const selectedBanks = [];
+    $('bank-select').querySelectorAll('input[type="checkbox"]:checked').forEach(cb => {
+      selectedBanks.push(parseInt(cb.value));
+    });
+    const selectedTypes = [];
+    $('type-select').querySelectorAll('input[type="checkbox"]:checked').forEach(cb => {
+      selectedTypes.push(cb.value);
+    });
+
+    let questions = [];
+    for (const bi of selectedBanks) {
+      if (appData.banks[bi]) {
+        questions.push(...appData.banks[bi].questions.map(q => ({ ...q, bankName: appData.banks[bi].name, bankIdx: bi })));
+      }
+    }
+    questions = questions.filter(q => selectedTypes.includes(q.type));
+    return questions;
+  }
+
+  // ========================================================================
+  //  QUIZ ENGINE
+  // ========================================================================
+  function startQuiz() {
+    let questions = getFilteredQuestions();
+    if (!questions.length) return toast('没有匹配的题目');
+
+    const mode = document.querySelector('input[name="quiz-mode"]:checked').value;
+    if (mode === 'random') shuffleArray(questions);
+
+    quizState = {
+      questions: questions,
+      mode: mode,
+      currentIdx: 0,
+      correct: 0,
+      wrong: 0,
+      skipped: 0,
+      answers: [], // { correct: bool| null, skipped: bool, userAnswer: string|null }
+      feedbackShown: false,
+      finished: false,
+      excludedTypes: ['short-answer', 'glossary'] // these don't count in accuracy
+    };
+
+    // Initialize answers tracking
+    questions.forEach(() => quizState.answers.push({ correct: null, skipped: false, userAnswer: null, revealed: false }));
+
+    $('quiz-settings').style.display = 'none';
+    $('quiz-active').style.display = 'block';
+    $('quiz-results').style.display = 'none';
+
+    renderQuestion();
+  }
+
+  function renderQuestion() {
+    if (!quizState || quizState.currentIdx >= quizState.questions.length) {
+      finishQuiz();
+      return;
+    }
+
+    const q = quizState.questions[quizState.currentIdx];
+    const idx = quizState.currentIdx;
+    const total = quizState.questions.length;
+
+    $('q-progress').textContent = `第 ${idx + 1} / ${total} 题`;
+    $('q-progress-bar').style.width = ((idx) / total * 100) + '%';
+    $('q-type-badge').textContent = TYPE_LABELS[q.type] || q.type;
+
+    // Stats
+    $('q-correct').textContent = quizState.correct;
+    $('q-wrong').textContent = quizState.wrong;
+    $('q-skipped').textContent = quizState.skipped;
+
+    // Stem
+    let stemHtml = escapeHTML(q.stem);
+    // For fill-blank: replace ___ with styled spans
+    if (q.type === 'fill-blank') {
+      stemHtml = stemHtml.replace(/_{3,}|〔\s*〕|\(\s*\)/g, '<span class="blank-underline">​</span>');
+    }
+    $('q-stem').innerHTML = stemHtml;
+
+    // Hide all answer areas
+    $('q-choice').style.display = 'none';
+    $('q-fill').style.display = 'none';
+    $('q-tf').style.display = 'none';
+    $('q-reveal').style.display = 'none';
     $('btn-skip').style.display = 'inline-flex';
+    $('btn-mistake').style.display = 'inline-flex';
     $('btn-next').style.display = 'none';
     $('q-feedback').className = 'feedback';
     $('q-feedback').style.display = 'none';
@@ -1267,6 +2950,7 @@
     showFeedbackOnly(q.answer, q.explanation, 'info');
     quizState.feedbackShown = true;
     $('btn-skip').style.display = 'none';
+    $('btn-mistake').style.display = 'none';
     $('btn-next').style.display = 'inline-flex';
     $('q-reveal').style.display = 'none';
     // Don't count in accuracy
@@ -1281,6 +2965,7 @@
     showFeedbackOnly(q.answer, q.explanation, 'skip');
     quizState.feedbackShown = true;
     $('btn-skip').style.display = 'none';
+    $('btn-mistake').style.display = 'none';
     $('btn-next').style.display = 'inline-flex';
     disableActiveInputs();
   }
@@ -1302,6 +2987,7 @@
       // Auto-advance after 1 second
       quizState.feedbackShown = true;
       $('btn-skip').style.display = 'none';
+      $('btn-mistake').style.display = 'none';
       $('btn-next').style.display = 'none';
       setTimeout(() => {
         if (quizState && !quizState.finished) nextQuestion();
@@ -1311,6 +2997,7 @@
       showFeedbackOnly(q.answer, q.explanation, 'wrong');
       quizState.feedbackShown = true;
       $('btn-skip').style.display = 'none';
+      $('btn-mistake').style.display = 'none';
       $('btn-next').style.display = 'inline-flex';
     }
 
